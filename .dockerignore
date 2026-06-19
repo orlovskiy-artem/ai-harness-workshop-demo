@@ -1,0 +1,4 @@
+# The image only needs entrypoint.sh; subprojects are bind-mounted at run time.
+# Ignore everything to keep the build context tiny, then allow back the one file.
+*
+!entrypoint.sh

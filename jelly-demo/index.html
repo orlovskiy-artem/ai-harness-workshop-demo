@@ -1,0 +1,291 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Soft-Body Jelly — Blind Harness vs Eyes-On Harness</title>
+<style>
+  :root { color-scheme: dark; }
+  body {
+    margin: 0; background: #0c0e14; color: #e8ecf4;
+    font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    display: flex; flex-direction: column; align-items: center; min-height: 100vh;
+  }
+  h1 { font-size: 22px; font-weight: 650; margin: 22px 0 2px; letter-spacing: .2px; }
+  .sub { color: #8b93a7; margin-bottom: 18px; font-size: 14px; }
+  .stage { display: flex; gap: 22px; flex-wrap: wrap; justify-content: center; }
+  .panel {
+    background: #11141d; border: 1px solid #20263a; border-radius: 14px;
+    padding: 14px 14px 10px; width: 380px;
+  }
+  .panel.bad  { box-shadow: 0 0 0 1px #3a1820, 0 18px 40px -24px #ff305a55; }
+  .panel.good { box-shadow: 0 0 0 1px #103226, 0 18px 40px -24px #19e08c55; }
+  .ptitle { display: flex; align-items: baseline; gap: 8px; margin: 2px 2px 10px; }
+  .ptitle .tag { font-weight: 700; font-size: 15px; }
+  .bad .tag  { color: #ff5d7a; }
+  .good .tag { color: #2ee6a0; }
+  .ptitle .desc { color: #7e879c; font-size: 12.5px; }
+  canvas { display: block; border-radius: 10px; background:
+    radial-gradient(120% 120% at 50% 0%, #161a26 0%, #0d1018 70%); width: 352px; height: 352px; }
+  .meter { margin-top: 9px; font-variant-numeric: tabular-nums; font-size: 12.5px; color: #aab2c6; }
+  .meter b { color: #e8ecf4; font-weight: 600; }
+  .bar { height: 7px; border-radius: 4px; background: #1c2233; margin-top: 5px; overflow: hidden; }
+  .bar > i { display: block; height: 100%; width: 0%; transition: width .08s linear; }
+  .bad  .bar > i { background: linear-gradient(90deg, #ff8a5b, #ff305a); }
+  .good .bar > i { background: linear-gradient(90deg, #2ee6a0, #19b3e0); }
+  .controls { margin: 22px 0 30px; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; justify-content:center; }
+  button {
+    background: #1b2030; color: #e8ecf4; border: 1px solid #2c3346; border-radius: 9px;
+    padding: 9px 16px; font-size: 14px; font-weight: 550; cursor: pointer;
+  }
+  button:hover { background: #232a3d; border-color: #3a445c; }
+  button.primary { background: #1d3a2c; border-color: #2b6b4e; color: #aef5d3; }
+  label.chk { color: #aab2c6; font-size: 13px; display: flex; align-items: center; gap: 6px; cursor: pointer; }
+  .hint { color: #69718a; font-size: 12.5px; max-width: 800px; text-align: center; margin: 0 16px 8px; }
+</style>
+</head>
+<body>
+  <h1>Soft-Body Jelly: same task, two harnesses</h1>
+  <div class="sub">Same model, same prompt intent &mdash; the only difference is whether the harness let the agent <b>run &amp; watch its own work</b>.</div>
+
+  <div class="stage">
+    <div class="panel bad">
+      <div class="ptitle"><span class="tag">&#10006; BLIND HARNESS</span><span class="desc">explicit Euler &middot; 1 substep &middot; no damping &middot; structural springs only</span></div>
+      <canvas id="cBad" width="352" height="352"></canvas>
+      <div class="meter">energy: <b id="eBad">0</b> &nbsp;<span id="sBad" style="color:#ff5d7a"></span><div class="bar"><i id="barBad"></i></div></div>
+    </div>
+    <div class="panel good">
+      <div class="ptitle"><span class="tag">&#10004; EYES-ON HARNESS</span><span class="desc">semi-implicit Euler &middot; 6 substeps &middot; damped &middot; structural+shear+bend</span></div>
+      <canvas id="cGood" width="352" height="352"></canvas>
+      <div class="meter">energy: <b id="eGood">0</b> &nbsp;<span id="sGood" style="color:#2ee6a0"></span><div class="bar"><i id="barGood"></i></div></div>
+    </div>
+  </div>
+
+  <div class="hint">Drag either blob to grab it. Hit <b>Poke both</b> to apply the <i>identical</i> impulse to each &mdash; watch the left one keep the energy and amplify it, while the right one absorbs it and settles.</div>
+
+  <div class="controls">
+    <button class="primary" id="poke">&#128165; Poke both</button>
+    <button id="drop">&#11015; Drop again</button>
+    <button id="reset">&#8635; Reset</button>
+    <label class="chk"><input type="checkbox" id="slow" /> slow-mo</label>
+  </div>
+
+<script>
+// ---------------------------------------------------------------------------
+// One physics engine, two configurations. The configs are the entire story:
+// the "blind" agent shipped code that LOOKS reasonable but injects energy;
+// the "eyes-on" agent ran it, saw the buzz/inversion, and fixed each cause.
+// ---------------------------------------------------------------------------
+
+const GRID = 7;          // points per side
+const SPACE = 34;        // rest spacing (px)
+const G = 900;           // gravity (px/s^2)
+const FLOOR = 338, WALL_L = 10, WALL_R = 342, CEIL = 6;
+
+function makeBody(cfg) {
+  const pts = [], springs = [];
+  const ox = 176 - (GRID - 1) * SPACE / 2;  // center horizontally
+  const oy = 40;                            // start near top -> it drops
+  for (let j = 0; j < GRID; j++)
+    for (let i = 0; i < GRID; i++)
+      pts.push({ x: ox + i * SPACE, y: oy + j * SPACE, vx: 0, vy: 0, grabbed: false });
+
+  const idx = (i, j) => j * GRID + i;
+  const link = (a, b, k) => {
+    const dx = pts[b].x - pts[a].x, dy = pts[b].y - pts[a].y;
+    springs.push({ a, b, rest: Math.hypot(dx, dy), k });
+  };
+  for (let j = 0; j < GRID; j++) for (let i = 0; i < GRID; i++) {
+    if (i + 1 < GRID) link(idx(i, j), idx(i + 1, j), cfg.kStruct);          // structural
+    if (j + 1 < GRID) link(idx(i, j), idx(i, j + 1), cfg.kStruct);
+    if (cfg.shear && i + 1 < GRID && j + 1 < GRID) {                         // shear (diagonals)
+      link(idx(i, j), idx(i + 1, j + 1), cfg.kShear);
+      link(idx(i + 1, j), idx(i, j + 1), cfg.kShear);
+    }
+    if (cfg.bend && i + 2 < GRID) link(idx(i, j), idx(i + 2, j), cfg.kBend); // bend (skip-one)
+    if (cfg.bend && j + 2 < GRID) link(idx(i, j), idx(i, j + 2), cfg.kBend);
+  }
+  return { pts, springs, cfg };
+}
+
+function accumulateForces(body, fx, fy) {
+  const { pts, springs, cfg } = body;
+  for (let i = 0; i < pts.length; i++) { fx[i] = 0; fy[i] = G; }   // mass = 1
+  for (const s of springs) {
+    const a = pts[s.a], b = pts[s.b];
+    let dx = b.x - a.x, dy = b.y - a.y;
+    let dist = Math.hypot(dx, dy) || 1e-6;
+    const nx = dx / dist, ny = dy / dist;
+    let f = s.k * (dist - s.rest);
+    if (cfg.springDamp) {                                          // velocity-relative damping
+      const rv = (b.vx - a.vx) * nx + (b.vy - a.vy) * ny;
+      f += cfg.springDamp * rv;
+    }
+    fx[s.a] += f * nx; fy[s.a] += f * ny;
+    fx[s.b] -= f * nx; fy[s.b] -= f * ny;
+  }
+}
+
+const FX = new Float64Array(GRID * GRID), FY = new Float64Array(GRID * GRID);
+
+function subStep(body, h, mouse) {
+  const { pts, cfg } = body;
+  accumulateForces(body, FX, FY);
+  for (let i = 0; i < pts.length; i++) {
+    const p = pts[i];
+    if (p.grabbed) {                       // grabbed point follows the cursor
+      p.x = mouse.x; p.y = mouse.y; p.vx = 0; p.vy = 0; continue;
+    }
+    if (cfg.explicit) {
+      // EXPLICIT Euler: advance position with OLD velocity, then update velocity.
+      // Unconditionally unstable for springs -> energy grows every cycle.
+      p.x += p.vx * h; p.y += p.vy * h;
+      p.vx += FX[i] * h; p.vy += FY[i] * h;
+    } else {
+      // SEMI-IMPLICIT (symplectic) Euler: update velocity first, then position.
+      p.vx += FX[i] * h; p.vy += FY[i] * h;
+      p.vx *= cfg.globalDamp; p.vy *= cfg.globalDamp;
+      p.x += p.vx * h; p.y += p.vy * h;
+    }
+    // boundaries
+    if (p.y > FLOOR) { p.y = FLOOR; p.vy *= -cfg.restitution; p.vx *= cfg.friction; }
+    if (p.y < CEIL)  { p.y = CEIL;  p.vy *= -cfg.restitution; }
+    if (p.x < WALL_L){ p.x = WALL_L; p.vx *= -cfg.restitution; }
+    if (p.x > WALL_R){ p.x = WALL_R; p.vx *= -cfg.restitution; }
+  }
+}
+
+function step(body, dt, mouse) {
+  const n = body.cfg.substeps, h = dt / n;
+  for (let s = 0; s < n; s++) subStep(body, h, mouse);
+}
+
+function kinetic(body) {
+  let e = 0;
+  for (const p of body.pts) e += 0.5 * (p.vx * p.vx + p.vy * p.vy);
+  return e;
+}
+
+// ---- the two configurations -----------------------------------------------
+const badCfg = {
+  explicit: true,  substeps: 1,
+  kStruct: 160, shear: false, bend: false,
+  springDamp: 0, globalDamp: 1, restitution: 0.6, friction: 0.92,
+};
+const goodCfg = {
+  explicit: false, substeps: 6,
+  kStruct: 220, shear: true, kShear: 200, bend: true, kBend: 90,
+  springDamp: 6, globalDamp: 0.994, restitution: 0.35, friction: 0.8,
+};
+
+let bad  = makeBody(badCfg);
+let good = makeBody(goodCfg);
+
+// ---- rendering ------------------------------------------------------------
+function draw(ctx, body, fill, edge, dot) {
+  const { pts } = body;
+  ctx.clearRect(0, 0, 352, 352);
+  // floor
+  ctx.strokeStyle = "#2a3147"; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(0, FLOOR + 2); ctx.lineTo(352, FLOOR + 2); ctx.stroke();
+  const idx = (i, j) => j * GRID + i;
+  // filled cells — inversions/overlaps become glaringly visible
+  ctx.fillStyle = fill; ctx.strokeStyle = edge; ctx.lineWidth = 1.2;
+  for (let j = 0; j < GRID - 1; j++) for (let i = 0; i < GRID - 1; i++) {
+    const a = pts[idx(i, j)], b = pts[idx(i + 1, j)], c = pts[idx(i + 1, j + 1)], d = pts[idx(i, j + 1)];
+    ctx.beginPath();
+    ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.lineTo(c.x, c.y); ctx.lineTo(d.x, d.y);
+    ctx.closePath(); ctx.fill(); ctx.stroke();
+  }
+  // points
+  ctx.fillStyle = dot;
+  for (const p of pts) { ctx.beginPath(); ctx.arc(p.x, p.y, 2.4, 0, 7); ctx.fill(); }
+}
+
+const cBad = document.getElementById("cBad").getContext("2d");
+const cGood = document.getElementById("cGood").getContext("2d");
+const eBad = document.getElementById("eBad"), eGood = document.getElementById("eGood");
+const barBad = document.getElementById("barBad"), barGood = document.getElementById("barGood");
+const sBad = document.getElementById("sBad"), sGood = document.getElementById("sGood");
+
+// ---- interaction ----------------------------------------------------------
+const mouse = { x: 0, y: 0, down: false };
+function grab(canvas, body, e) {
+  const r = canvas.getBoundingClientRect();
+  mouse.x = (e.clientX - r.left) * 352 / r.width;
+  mouse.y = (e.clientY - r.top) * 352 / r.height;
+  let best = -1, bd = 24 * 24;
+  for (let i = 0; i < body.pts.length; i++) {
+    const dx = body.pts[i].x - mouse.x, dy = body.pts[i].y - mouse.y, d = dx * dx + dy * dy;
+    if (d < bd) { bd = d; best = i; }
+  }
+  if (best >= 0) { body.pts[best].grabbed = true; mouse.down = true; }
+}
+function release(body) { for (const p of body.pts) p.grabbed = false; mouse.down = false; }
+function move(canvas, e) {
+  const r = canvas.getBoundingClientRect();
+  mouse.x = (e.clientX - r.left) * 352 / r.width;
+  mouse.y = (e.clientY - r.top) * 352 / r.height;
+}
+for (const [cv, body] of [["cBad", bad], ["cGood", good]]) {
+  const el = document.getElementById(cv);
+  el.addEventListener("mousedown", e => grab(el, body, e));
+  el.addEventListener("mousemove", e => move(el, e));
+  window.addEventListener("mouseup", () => release(body));
+}
+
+function pokeBoth() {
+  // identical impulse to both blobs, so any divergence is purely the integrator
+  for (const body of [bad, good])
+    for (const p of body.pts) { p.vx += 220; p.vy -= 360; }
+}
+document.getElementById("poke").onclick = pokeBoth;
+document.getElementById("drop").onclick = () => {
+  for (const body of [bad, good]) for (const p of body.pts) { p.y -= 120; p.vx = 0; p.vy = 0; }
+};
+document.getElementById("reset").onclick = () => { bad = makeBody(badCfg); good = makeBody(goodCfg); rebind(); };
+const slow = document.getElementById("slow");
+
+function rebind() {
+  // re-attach handlers to the fresh bodies after reset
+  const map = [["cBad", () => bad], ["cGood", () => good]];
+  for (const [cv, get] of map) {
+    const el = document.getElementById(cv);
+    el.onmousedown = e => grab(el, get(), e);
+    el.onmousemove = e => move(el, e);
+    window.addEventListener("mouseup", () => release(get()));
+  }
+}
+rebind();
+
+// ---- main loop ------------------------------------------------------------
+let last = performance.now();
+let badBlown = false;
+function frame(now) {
+  let dt = Math.min((now - last) / 1000, 1 / 50);   // cap dt for sanity
+  last = now;
+  if (slow.checked) dt *= 0.25;
+
+  step(bad, dt, mouse);
+  step(good, dt, mouse);
+
+  // guard against NaN nuking the canvas — reflavor as "detonated", keep visible
+  for (const p of bad.pts) if (!isFinite(p.x) || !isFinite(p.y)) { badBlown = true; }
+  if (badBlown) { bad = makeBody(badCfg); for (const p of bad.pts){p.vx+=200;p.vy-=300;} badBlown = false; rebind(); }
+
+  draw(cBad, bad, "rgba(255,70,110,0.16)", "rgba(255,93,122,0.55)", "#ff7d96");
+  draw(cGood, good, "rgba(46,230,160,0.16)", "rgba(46,230,160,0.55)", "#7df0c4");
+
+  const eb = kinetic(bad), eg = kinetic(good);
+  eBad.textContent = eb.toFixed(0); eGood.textContent = eg.toFixed(0);
+  barBad.style.width = Math.min(100, eb / 8000 * 100) + "%";
+  barGood.style.width = Math.min(100, eg / 8000 * 100) + "%";
+  sBad.innerHTML    = eb > 4000 ? "&#9888; gaining energy!" : (eb > 1200 ? "buzzing…" : "");
+  sGood.innerHTML   = eg < 150 ? "settled &#10003;" : "wobbling…";
+
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

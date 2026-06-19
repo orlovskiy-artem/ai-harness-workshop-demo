@@ -1,0 +1,287 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Soft-body Jelly Cube</title>
+<style>
+  html,body{margin:0;height:100%;background:#0e1117;color:#e6edf3;font:14px/1.4 ui-monospace,Menlo,Consolas,monospace;overflow:hidden}
+  #wrap{position:relative;width:900px;height:700px;margin:0 auto}
+  canvas{display:block;background:#0e1117}
+  #hud{position:absolute;left:12px;top:10px;white-space:pre;pointer-events:none;text-shadow:0 1px 2px #000}
+  #hud b{color:#7ee787}
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="c" width="900" height="700"></canvas>
+  <div id="hud"></div>
+</div>
+<script>
+//============================================================================
+// CONFIG
+//============================================================================
+const CFG = {
+  cols: 6, rows: 6,        // lattice resolution (particles = cols*rows)
+  spacing: 42,             // rest distance between adjacent particles (px)
+  originX: 360, originY: 90,
+  mass: 1.0,
+  PHASE: 'e',              // 'a' static; 'b' fall; 'c' energy; 'd' drag; 'e' tuned
+  grabRadius: 50,          // px: how close a click must be to grab a particle
+
+  // physics
+  gravity: 900,            // px/s^2
+  substeps: 10,            // integrator substeps per frame (more = softer springs OK)
+  floorY: 640,             // floor line (px)
+  wallL: 20, wallR: 880,   // side walls
+  restitution: 0.05,       // jello barely bounces — it absorbs the hit
+  springDamp: 2.6,         // axial spring damping: low enough to wobble, high enough to settle
+  drag: 0.30,              // gentle global velocity damping (per second)
+};
+
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+const hud = document.getElementById('hud');
+const W = canvas.width, H = canvas.height;
+
+//============================================================================
+// LATTICE + SPRING TOPOLOGY
+//============================================================================
+// Particle: position p={x,y}, previous-frame velocity v={x,y}, inverse mass.
+const P = [];            // particles
+function idx(i,j){ return j*CFG.cols + i; }   // i=col, j=row
+
+for (let j=0;j<CFG.rows;j++){
+  for (let i=0;i<CFG.cols;i++){
+    P.push({
+      x: CFG.originX + i*CFG.spacing,
+      y: CFG.originY + j*CFG.spacing,
+      vx: 0, vy: 0,
+      m: CFG.mass, invm: 1/CFG.mass,
+    });
+  }
+}
+
+// Spring: {a,b,rest,k,type}. Three families so the lattice keeps its shape:
+//  - structural: 4-neighbour grid edges        (resist stretch/compress)
+//  - shear:      both diagonals of every cell   (resist shearing/parallelogram)
+//  - bend:       skip-one neighbours            (resist folding / inversion)
+const S = [];
+function addSpring(a,b,k,type){
+  const dx=P[b].x-P[a].x, dy=P[b].y-P[a].y;
+  S.push({a,b,rest:Math.hypot(dx,dy),k,type});
+}
+// Spring stiffnesses (N/px-ish, in our unit system). Structural stiffest,
+// shear a bit softer, bend softest — enough to forbid inversion, not so much
+// it goes numerically stiff.
+const K = { struct: 800, shear: 500, bend: 320 };
+
+for (let j=0;j<CFG.rows;j++){
+  for (let i=0;i<CFG.cols;i++){
+    // structural
+    if (i+1<CFG.cols) addSpring(idx(i,j), idx(i+1,j), K.struct,'struct');
+    if (j+1<CFG.rows) addSpring(idx(i,j), idx(i,j+1), K.struct,'struct');
+    // shear (both diagonals of each cell)
+    if (i+1<CFG.cols && j+1<CFG.rows){
+      addSpring(idx(i,j),   idx(i+1,j+1), K.shear,'shear');
+      addSpring(idx(i+1,j), idx(i,j+1),   K.shear,'shear');
+    }
+    // bend (skip one)
+    if (i+2<CFG.cols) addSpring(idx(i,j), idx(i+2,j), K.bend,'bend');
+    if (j+2<CFG.rows) addSpring(idx(i,j), idx(i,j+2), K.bend,'bend');
+  }
+}
+
+//============================================================================
+// PHYSICS  — semi-implicit (symplectic) Euler with substeps
+//============================================================================
+// Per substep:
+//   1. accumulate forces (gravity + spring elastic + spring axial damping)
+//   2. v += (F/m) * dt          <-- velocity FIRST  (this is what makes it
+//   3. x += v * dt                  symplectic, not explicit Euler)
+//   4. resolve collisions on x, reflect v
+const F = P.map(()=>({x:0,y:0}));   // force accumulator
+
+function accumulateForces(){
+  for (let i=0;i<P.length;i++){ F[i].x=0; F[i].y = P[i].m*CFG.gravity; }
+  for (const s of S){
+    const a=P[s.a], b=P[s.b];
+    let dx=b.x-a.x, dy=b.y-a.y;
+    let len=Math.hypot(dx,dy) || 1e-6;
+    const nx=dx/len, ny=dy/len;
+    // Hooke: F = -k (len - rest) along axis
+    const fSpring = s.k * (len - s.rest);
+    // axial damping: project relative velocity onto the spring axis
+    const dvx=b.vx-a.vx, dvy=b.vy-a.vy;
+    const vRel = dvx*nx + dvy*ny;
+    const fDamp = CFG.springDamp * vRel;
+    const f = fSpring + fDamp;
+    const fx=f*nx, fy=f*ny;
+    F[s.a].x+=fx; F[s.a].y+=fy;   // pull a toward b
+    F[s.b].x-=fx; F[s.b].y-=fy;
+  }
+}
+
+function integrate(dt){
+  accumulateForces();
+  const dragFactor = Math.exp(-CFG.drag*dt);   // stable global damping
+  for (let i=0;i<P.length;i++){
+    const p=P[i];
+    // Grabbed particle is a kinematic constraint: it tracks the mouse exactly,
+    // and we hand it the mouse's velocity so neighbours get pulled along softly
+    // through the springs (rather than snapping). This can't inject energy
+    // beyond the work the user's hand does.
+    if (i===grab.id){
+      p.x=mouse.x; p.y=mouse.y; p.vx=mouse.vx; p.vy=mouse.vy; continue;
+    }
+    if (p.pinned) { p.vx=0; p.vy=0; continue; }
+    // 1) velocity update from forces  (symplectic Euler step 1)
+    p.vx = (p.vx + (F[i].x*p.invm)*dt) * dragFactor;
+    p.vy = (p.vy + (F[i].y*p.invm)*dt) * dragFactor;
+    // 2) position update from the NEW velocity (step 2)
+    p.x += p.vx*dt;
+    p.y += p.vy*dt;
+  }
+  collide();
+}
+
+function collide(){
+  for (const p of P){
+    if (p.y > CFG.floorY){ p.y=CFG.floorY; if (p.vy>0) p.vy = -p.vy*CFG.restitution; }
+    if (p.x < CFG.wallL){ p.x=CFG.wallL;  if (p.vx<0) p.vx = -p.vx*CFG.restitution; }
+    if (p.x > CFG.wallR){ p.x=CFG.wallR;  if (p.vx>0) p.vx = -p.vx*CFG.restitution; }
+  }
+}
+
+function step(frameDt){
+  // clamp dt so a tab-stall can't explode the sim, then split into substeps
+  const dt = Math.min(frameDt, 1/30) / CFG.substeps;
+  for (let s=0;s<CFG.substeps;s++) integrate(dt);
+}
+
+//============================================================================
+// MOUSE DRAG  — grab nearest particle, the rest follows softly via the springs
+//============================================================================
+const mouse = { x:0, y:0, px:0, py:0, vx:0, vy:0, down:false };
+const grab  = { id:-1 };
+
+function canvasPos(e){
+  const r=canvas.getBoundingClientRect();
+  return { x:(e.clientX-r.left)*(W/r.width), y:(e.clientY-r.top)*(H/r.height) };
+}
+function nearestParticle(x,y){
+  let best=-1, bd=CFG.grabRadius*CFG.grabRadius;
+  for (let i=0;i<P.length;i++){
+    const dx=P[i].x-x, dy=P[i].y-y, d=dx*dx+dy*dy;
+    if (d<bd){ bd=d; best=i; }
+  }
+  return best;
+}
+canvas.addEventListener('mousedown', e=>{
+  const m=canvasPos(e); mouse.x=mouse.px=m.x; mouse.y=mouse.py=m.y;
+  mouse.vx=mouse.vy=0; mouse.down=true;
+  grab.id = nearestParticle(m.x,m.y);
+});
+window.addEventListener('mousemove', e=>{
+  const m=canvasPos(e); mouse.x=m.x; mouse.y=m.y;
+});
+window.addEventListener('mouseup', ()=>{ mouse.down=false; grab.id=-1; });
+
+// update mouse velocity once per frame (used to drive the grabbed particle)
+function updateMouse(frameDt){
+  if (frameDt>0){ mouse.vx=(mouse.x-mouse.px)/frameDt; mouse.vy=(mouse.y-mouse.py)/frameDt; }
+  mouse.px=mouse.x; mouse.py=mouse.y;
+}
+
+// ---- energy bookkeeping (proves the integrator doesn't inject energy) ----
+function kineticEnergy(){
+  let e=0; for (const p of P) e += 0.5*p.m*(p.vx*p.vx+p.vy*p.vy); return e;
+}
+function springPE(){
+  let e=0; for (const s of S){
+    const dx=P[s.b].x-P[s.a].x, dy=P[s.b].y-P[s.a].y;
+    const d=Math.hypot(dx,dy)-s.rest; e += 0.5*s.k*d*d;
+  } return e;
+}
+function gravityPE(){            // measured from floor, so it's >=0 and falling lowers it
+  let e=0; for (const p of P) e += p.m*CFG.gravity*(CFG.floorY-p.y); return e;
+}
+
+//============================================================================
+// RENDER
+//============================================================================
+const COL = {
+  struct:'rgba(126,231,135,0.55)',
+  shear: 'rgba(88,166,255,0.30)',
+  bend:  'rgba(255,166,87,0.18)',
+};
+function draw(){
+  ctx.clearRect(0,0,W,H);
+
+  // floor + walls
+  ctx.strokeStyle='#30363d'; ctx.lineWidth=2;
+  ctx.beginPath();
+  ctx.moveTo(CFG.wallL,0); ctx.lineTo(CFG.wallL,CFG.floorY);
+  ctx.lineTo(CFG.wallR,CFG.floorY); ctx.lineTo(CFG.wallR,0);
+  ctx.stroke();
+  ctx.fillStyle='#161b22';
+  ctx.fillRect(CFG.wallL,CFG.floorY,CFG.wallR-CFG.wallL,H-CFG.floorY);
+
+  // springs, drawn bend->shear->struct so structural sits on top
+  for (const fam of ['bend','shear','struct']){
+    ctx.strokeStyle = COL[fam];
+    ctx.lineWidth = fam==='struct'?2:1;
+    ctx.beginPath();
+    for (const s of S){
+      if (s.type!==fam) continue;
+      ctx.moveTo(P[s.a].x, P[s.a].y);
+      ctx.lineTo(P[s.b].x, P[s.b].y);
+    }
+    ctx.stroke();
+  }
+  // particles
+  ctx.fillStyle = '#e6edf3';
+  for (const p of P){
+    ctx.beginPath(); ctx.arc(p.x,p.y,3,0,7); ctx.fill();
+  }
+  // grabbed particle highlight
+  if (grab.id>=0){
+    const g=P[grab.id];
+    ctx.strokeStyle='#f778ba'; ctx.lineWidth=2;
+    ctx.beginPath(); ctx.arc(g.x,g.y,9,0,7); ctx.stroke();
+  }
+}
+
+function fmt(n){ return n.toLocaleString('en-US',{maximumFractionDigits:0}); }
+function updateHUD(){
+  const ke=kineticEnergy(), spe=springPE(), gpe=gravityPE();
+  const tot=ke+spe+gpe;
+  hud.innerHTML =
+    `phase ${CFG.PHASE}   springs <b>${S.length}</b> (struct/shear/bend)\n`+
+    `KE   <b>${fmt(ke)}</b>\n`+
+    `PE   spring ${fmt(spe)}  grav ${fmt(gpe)}\n`+
+    `TOTAL <b>${fmt(tot)}</b>`;
+}
+
+//============================================================================
+// MAIN LOOP
+//============================================================================
+const energyLog = [];   // {t, ke, total}
+let simTime = 0, last = null;
+function frame(ts){
+  if (last==null) last=ts;
+  let dt=(ts-last)/1000; last=ts;
+  if (dt>0){ updateMouse(dt); step(dt); simTime+=Math.min(dt,1/30); }
+  energyLog.push({t:simTime, ke:kineticEnergy(), total:kineticEnergy()+springPE()+gravityPE()});
+  if (energyLog.length>2000) energyLog.shift();
+  draw();
+  updateHUD();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+// expose for test harness
+window.sim = { P, S, CFG, kineticEnergy, springPE, gravityPE, energyLog,
+               total:()=>kineticEnergy()+springPE()+gravityPE() };
+</script>
+</body>
+</html>

@@ -1,0 +1,27 @@
+# Shared Claude Code (via OpenRouter) environment for the whole workshop.
+# One image, one compose file at the workshop root; every skill subproject is
+# bind-mounted into /work so you can run any of them with Claude Code.
+#
+#   docker compose build
+#   docker compose run --rm claude            # interactive shell in /work
+#       cd cyclic-sieve && claude             # then trigger the skill, e.g. /sieve
+#
+# Mounts are bind mounts (not copies): edits and any state the skills write
+# (sieve.state, pipeline.log, tree.json, ...) appear live on the host too.
+services:
+  claude:
+    build: .
+    image: claude-openrouter
+    env_file: .env                 # supplies OPENROUTER_API_KEY -> ANTHROPIC_AUTH_TOKEN
+    working_dir: /work
+    volumes:
+      # Claude Code examples (.claude/skills):
+      - ./skills-programming:/work/skills-programming      # sequential chain A->B->C
+      - ./cyclic-sieve:/work/cyclic-sieve                  # cyclic invocation (loop N x)
+      - ./recursive-traversal:/work/recursive-traversal    # recursion (BFS + DFS)
+      - ./parallel-subagents:/work/parallel-subagents      # fan-out (/syscheck)
+      # opencode example (uses .opencode/skills, run with `opencode` not `claude`):
+      - ./background-subagent:/work/background-subagent     # one background subagent
+    stdin_open: true               # -i  (interactive)
+    tty: true                      # -t  (allocate a TTY)
+    command: bash

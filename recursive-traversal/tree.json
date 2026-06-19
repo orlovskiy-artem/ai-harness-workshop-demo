@@ -1,0 +1,20 @@
+{
+  "root": 1,
+  "nodes": {
+    "1":  { "label": "Living thing?",   "children": [2, 3] },
+    "2":  { "label": "Has legs?",       "children": [4, 5] },
+    "3":  { "label": "Electronic?",     "children": [6, 7] },
+    "4":  { "label": "Mammal?",         "children": [8, 9] },
+    "5":  { "label": "Grows in soil?",  "children": [10, 11] },
+    "6":  { "label": "Has a screen?",   "children": [12, 13] },
+    "7":  { "label": "Has wheels?",     "children": [14, 15] },
+    "8":  { "label": "Dog",             "children": [] },
+    "9":  { "label": "Bird",            "children": [] },
+    "10": { "label": "Oak tree",        "children": [] },
+    "11": { "label": "Snake",           "children": [] },
+    "12": { "label": "Phone",           "children": [] },
+    "13": { "label": "Toaster",         "children": [] },
+    "14": { "label": "Car",             "children": [] },
+    "15": { "label": "Rock",            "children": [] }
+  }
+}
